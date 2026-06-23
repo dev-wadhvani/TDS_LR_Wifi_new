@@ -6,7 +6,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
-
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -22,11 +21,12 @@
 #include "lwip/inet.h"
 #include "lwip/netdb.h"
 
+#include "ws2812_spi.h"
 
 // ================= CONFIG =================
 
-#define WIFI_SSID "Dev"
-#define WIFI_PASS "123456789"
+#define WIFI_SSID "Anedya_5Ghz"
+#define WIFI_PASS "Anedya@23!@#"
 
 #define LAPTOP_IP "10.23.0.61"
 #define UDP_PORT 3333
@@ -47,8 +47,14 @@
 
 #define FLOW_THRESHOLD 0.400f   // L/min
 
-// =========================================
+// ================= WS2812 =================
 
+#define WS2812_GPIO       GPIO_NUM_5
+#define WS2812_LED_COUNT  2
+
+#define LED_BRIGHTNESS    30
+
+// =========================================
 
 static QueueHandle_t interval_queue;
 
@@ -60,6 +66,9 @@ static bool internet_connected = false;
 
 static volatile uint32_t flow_pulse_count = 0;
 
+// WS2812 Object
+static ws2812_t led_strip;
+
 
 // ======================================================
 // Adaptive TDS Model
@@ -69,28 +78,19 @@ static inline float calculate_tds(float freq, float flow)
 {
     float tds;
 
-    // -------- Low / No Flow Model --------
     if (flow < FLOW_THRESHOLD)
     {
-        // TDS = 9e-7 F^2 + 0.0683 F + 3.5733
-
         tds = (9e-7f * freq * freq)
             + (0.0683f * freq)
             + 3.5733f;
     }
-
-    // -------- Normal Flow Model --------
     else
     {
-        // TDS = 0.0901 F + 501.9 Q - 266.8
-
         tds = (0.050637f * freq)
             + (1248.14f * flow)
             - 499.84f;
     }
-    
 
-    // Prevent negative TDS
     if (tds < 0)
         tds = 0;
 
@@ -137,7 +137,6 @@ static void wifi_init(void)
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     esp_wifi_init(&cfg);
 
-
     esp_event_handler_instance_register(
         WIFI_EVENT,
         ESP_EVENT_ANY_ID,
@@ -152,14 +151,12 @@ static void wifi_init(void)
         NULL,
         NULL);
 
-
     wifi_config_t wifi_config = {
         .sta = {
             .ssid = WIFI_SSID,
             .password = WIFI_PASS,
         }
     };
-
 
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
@@ -188,6 +185,7 @@ static bool internet_available(void)
         return false;
 
     int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+
     if (sock < 0)
         return false;
 
@@ -196,8 +194,17 @@ static bool internet_available(void)
         .tv_usec = 0
     };
 
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(sock,
+               SOL_SOCKET,
+               SO_SNDTIMEO,
+               &timeout,
+               sizeof(timeout));
+
+    setsockopt(sock,
+               SOL_SOCKET,
+               SO_RCVTIMEO,
+               &timeout,
+               sizeof(timeout));
 
     struct sockaddr_in test_addr = {
         .sin_family = AF_INET,
@@ -205,7 +212,11 @@ static bool internet_available(void)
         .sin_addr.s_addr = inet_addr("1.1.1.1")
     };
 
-    int result = connect(sock, (struct sockaddr *)&test_addr, sizeof(test_addr));
+    int result =
+        connect(sock,
+                (struct sockaddr *)&test_addr,
+                sizeof(test_addr));
+
     close(sock);
 
     return result == 0;
@@ -224,13 +235,18 @@ static void IRAM_ATTR freq_isr_handler(void *arg)
 
     if (last_time != 0)
     {
-        uint32_t interval = (uint32_t)(now - last_time);
+        uint32_t interval =
+            (uint32_t)(now - last_time);
 
         BaseType_t hp = pdFALSE;
 
-        xQueueSendFromISR(interval_queue, &interval, &hp);
+        xQueueSendFromISR(
+            interval_queue,
+            &interval,
+            &hp);
 
-        if (hp) portYIELD_FROM_ISR();
+        if (hp)
+            portYIELD_FROM_ISR();
     }
 
     last_time = now;
@@ -244,175 +260,282 @@ static void IRAM_ATTR flow_isr_handler(void *arg)
 
 
 // ======================================================
-// TASK
+// RGB STATUS TASK
+// ======================================================
+
+void rgb_status_task(void *pv)
+{
+    bool blink_state = false;
+
+    while (1)
+    {
+        //------------------------------------------------
+        // LED0 -> Tank Status
+        //------------------------------------------------
+
+        int float_level =
+            gpio_get_level(FLOAT_SWITCH_PIN);
+
+        if (float_level)
+        {
+            // Tank Empty -> GREEN
+
+            ws2812_set_pixel(
+                &led_strip,
+                0,
+                0,
+                LED_BRIGHTNESS,
+                0
+            );
+        }
+        else
+        {
+            // Tank Full -> RED
+
+            ws2812_set_pixel(
+                &led_strip,
+                0,
+                LED_BRIGHTNESS,
+                0,
+                0
+            );
+        }
+
+        //------------------------------------------------
+        // LED1 -> WiFi + Internet Status
+        //------------------------------------------------
+
+        if (!wifi_connected)
+        {
+            // RED
+
+            ws2812_set_pixel(
+                &led_strip,
+                1,
+                LED_BRIGHTNESS,
+                0,
+                0
+            );
+        }
+        else
+        {
+            if (internet_connected)
+            {
+                // SOLID GREEN
+
+                ws2812_set_pixel(
+                    &led_strip,
+                    1,
+                    0,
+                    LED_BRIGHTNESS,
+                    0
+                );
+            }
+            else
+            {
+                // BLINK GREEN
+
+                if (blink_state)
+                {
+                    ws2812_set_pixel(
+                        &led_strip,
+                        1,
+                        0,
+                        LED_BRIGHTNESS,
+                        0
+                    );
+                }
+                else
+                {
+                    ws2812_set_pixel(
+                        &led_strip,
+                        1,
+                        0,
+                        0,
+                        0
+                    );
+                }
+
+                blink_state = !blink_state;
+            }
+        }
+
+        //------------------------------------------------
+        // Refresh LEDs
+        //------------------------------------------------
+
+        ws2812_refresh(&led_strip);
+
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+
+// ======================================================
+// MAIN TASK
 // ======================================================
 
 void frequency_task(void *pv)
 {
-    interval_queue = xQueueCreate(QUEUE_LENGTH,
-                                 sizeof(uint32_t));
+    interval_queue = xQueueCreate(
+        QUEUE_LENGTH,
+        sizeof(uint32_t));
 
-
-    // Control Pin
     gpio_config_t ctrl = {
         .pin_bit_mask = (1ULL << CONTROL_PIN),
         .mode = GPIO_MODE_OUTPUT
     };
+
     gpio_config(&ctrl);
 
-    gpio_set_level(CONTROL_PIN, 0); // Set control pin low to power the sensor
+    gpio_set_level(CONTROL_PIN, 0);
 
-
-    // Pump/Bypass/Autoflush Pins
     gpio_config_t out_pins = {
-        .pin_bit_mask = (1ULL << PUMP_PIN) | (1ULL << BYPASS_PIN) | (1ULL << AUTOFLUSH_PIN),
+        .pin_bit_mask =
+            (1ULL << PUMP_PIN) |
+            (1ULL << BYPASS_PIN) |
+            (1ULL << AUTOFLUSH_PIN),
+
         .mode = GPIO_MODE_OUTPUT
     };
+
     gpio_config(&out_pins);
 
-    // Ensure outputs start LOW
     gpio_set_level(PUMP_PIN, 0);
     gpio_set_level(BYPASS_PIN, 0);
     gpio_set_level(AUTOFLUSH_PIN, 0);
 
-    // Float switch input
     gpio_config_t float_sw = {
         .pin_bit_mask = (1ULL << FLOAT_SWITCH_PIN),
         .mode = GPIO_MODE_INPUT
     };
+
     gpio_config(&float_sw);
 
-
-    // Frequency Pin
     gpio_config_t in = {
         .pin_bit_mask = (1ULL << INPUT_PIN),
         .mode = GPIO_MODE_INPUT,
         .intr_type = GPIO_INTR_POSEDGE
     };
+
     gpio_config(&in);
 
-
-    // Flow Pin
     gpio_config_t flow = {
         .pin_bit_mask = (1ULL << FLOW_PIN),
         .mode = GPIO_MODE_INPUT,
         .intr_type = GPIO_INTR_POSEDGE
     };
-    gpio_config(&flow);
 
+    gpio_config(&flow);
 
     gpio_install_isr_service(0);
 
-    gpio_isr_handler_add(INPUT_PIN,
-                         freq_isr_handler,
-                         NULL);
+    gpio_isr_handler_add(
+        INPUT_PIN,
+        freq_isr_handler,
+        NULL);
 
-    gpio_isr_handler_add(FLOW_PIN,
-                         flow_isr_handler,
-                         NULL);
-
+    gpio_isr_handler_add(
+        FLOW_PIN,
+        flow_isr_handler,
+        NULL);
 
     float raw_freq = 0;
     float filtered_freq = 0;
     float flow_rate_lmin = 0;
     float tds = 0;
 
-
     uint32_t interval;
 
-    int64_t last_send = esp_timer_get_time();
-    int64_t last_flow_calc = esp_timer_get_time();
+    int64_t last_send =
+        esp_timer_get_time();
 
+    int64_t last_flow_calc =
+        esp_timer_get_time();
 
     while (1)
     {
-        // ---------------- Frequency ----------------
-
-        if (xQueueReceive(interval_queue,
-                          &interval,
-                          pdMS_TO_TICKS(100)))
+        if (xQueueReceive(
+                interval_queue,
+                &interval,
+                pdMS_TO_TICKS(100)))
         {
-            raw_freq = 1000000.0f / interval;
+            raw_freq =
+                1000000.0f / interval;
 
             if (filtered_freq == 0)
                 filtered_freq = raw_freq;
             else
+            {
                 filtered_freq =
                     ALPHA * raw_freq +
                     (1 - ALPHA) * filtered_freq;
+            }
         }
 
+        int64_t now =
+            esp_timer_get_time();
 
-        int64_t now = esp_timer_get_time();
+        int float_level =
+            gpio_get_level(FLOAT_SWITCH_PIN);
 
-        // Float switch control: run pump/bypass/autoflush when switch is HIGH
-        int float_level = gpio_get_level(FLOAT_SWITCH_PIN);
         if (float_level)
         {
             gpio_set_level(PUMP_PIN, 1);
-            gpio_set_level(BYPASS_PIN, 1);
+            gpio_set_level(BYPASS_PIN, 0);
             gpio_set_level(AUTOFLUSH_PIN, 1);
         }
         else
         {
             gpio_set_level(PUMP_PIN, 0);
-            gpio_set_level(BYPASS_PIN, 0);
+            gpio_set_level(BYPASS_PIN, 1);
             gpio_set_level(AUTOFLUSH_PIN, 0);
         }
 
-
-        // ---------------- Flow ----------------
-
         if (now - last_flow_calc >= 1000000)
         {
-            uint32_t pulses = flow_pulse_count;
+            uint32_t pulses =
+                flow_pulse_count;
 
             flow_pulse_count = 0;
 
-            float flow_freq = pulses * 2.0f;
+            float flow_freq =
+                pulses * 2.0f;
 
-            flow_rate_lmin = flow_freq / 150.0f;
+            flow_rate_lmin =
+                flow_freq / 150.0f;
 
             last_flow_calc = now;
         }
-
-
-        // ---------------- CSV Output ----------------
 
         if (now - last_send >= SEND_INTERVAL_MS * 1000)
         {
             char msg[128];
 
+            tds = calculate_tds(
+                filtered_freq,
+                flow_rate_lmin);
 
-            // ---- Adaptive TDS ----
-            tds = calculate_tds(filtered_freq,
-                                flow_rate_lmin);
-
-
-            // Raw,Filtered,Flow,TDS
-            snprintf(msg, sizeof(msg),
+            snprintf(msg,
+                     sizeof(msg),
                      "%.2f,%.2f,%.3f,%.2f\n",
                      raw_freq,
                      filtered_freq,
                      flow_rate_lmin,
                      tds);
 
-
-            // Serial
             printf("%s", msg);
 
-
-            // UDP
             if (wifi_connected)
             {
-                sendto(udp_sock,
-                       msg,
-                       strlen(msg),
-                       0,
-                       (struct sockaddr *)&dest_addr,
-                       sizeof(dest_addr));
+                sendto(
+                    udp_sock,
+                    msg,
+                    strlen(msg),
+                    0,
+                    (struct sockaddr *)&dest_addr,
+                    sizeof(dest_addr));
             }
-
 
             last_send = now;
         }
@@ -428,37 +551,82 @@ void internet_check_task(void *pv)
     {
         vTaskDelay(pdMS_TO_TICKS(15000));
 
-        internet_connected = internet_available();
+        internet_connected =
+            internet_available();
 
         if (wifi_connected)
         {
-            printf("Wifi- Connected, Internet- %s\n",
-                   internet_connected ? "Connected" : "Disconnected");
+            printf(
+                "Wifi- Connected, Internet- %s\n",
+                internet_connected ?
+                "Connected" :
+                "Disconnected");
         }
         else
         {
-            printf("Wifi- Disconnected, Internet- Disconnected\n");
+            printf(
+                "Wifi- Disconnected, Internet- Disconnected\n");
         }
     }
 }
 
 
+// ======================================================
+
 void app_main(void)
 {
+    //------------------------------------------------
+    // RGB INIT
+    //------------------------------------------------
+
+    ESP_ERROR_CHECK(
+        ws2812_init(
+            &led_strip,
+            SPI2_HOST,
+            WS2812_GPIO,
+            WS2812_LED_COUNT
+        )
+    );
+
+    ws2812_clear(&led_strip);
+
+    //------------------------------------------------
+    // Existing Firmware Init
+    //------------------------------------------------
+
     wifi_init();
+
     udp_init();
 
-    xTaskCreate(frequency_task,
-                "freq_task",
-                4096,
-                NULL,
-                5,
-                NULL);
+    //------------------------------------------------
+    // Existing Tasks
+    //------------------------------------------------
 
-    xTaskCreate(internet_check_task,
-                "internet_check_task",
-                4096,
-                NULL,
-                4,
-                NULL);
+    xTaskCreate(
+        frequency_task,
+        "freq_task",
+        4096,
+        NULL,
+        5,
+        NULL);
+
+    xTaskCreate(
+        internet_check_task,
+        "internet_check_task",
+        4096,
+        NULL,
+        4,
+        NULL);
+
+    //------------------------------------------------
+    // RGB Task
+    //------------------------------------------------
+
+    xTaskCreate(
+        rgb_status_task,
+        "rgb_status_task",
+        4096,
+        NULL,
+        1,
+        NULL);
 }

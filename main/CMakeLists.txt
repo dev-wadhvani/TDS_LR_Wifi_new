@@ -1,2 +1,7 @@
-idf_component_register(SRCS "ws2812_spi.c" "main.c"
-                    INCLUDE_DIRS ".")
+idf_component_register(
+    SRCS
+        "main.c"
+        "ws2812_spi.c"
+
+    INCLUDE_DIRS "."
+)
